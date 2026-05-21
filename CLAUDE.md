@@ -1,166 +1,109 @@
 # CLAUDE.md - Technical Notes for LLM Council
 
-This file contains technical details, architectural decisions, and important implementation notes for future development sessions.
+Technical notes for future development sessions.
 
-## Project Overview
+## What this is
 
-LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively answer user questions. The key innovation is anonymized peer review in Stage 2, preventing models from playing favorites.
+A headless, multi-LLM deliberation engine exposed as an **MCP tool** for an
+agent (built for [OpenClaw](https://en.wikipedia.org/wiki/OpenClaw), works with
+any MCP client). It is a fork of Karpathy's `llm-council` web app, rearchitected:
+the web frontend, FastAPI server, and JSON storage were removed; the OpenRouter
+HTTP client was replaced with provider-agnostic LiteLLM; and the core was made
+stateless and wrapped in MCP/CLI entry points.
+
+The core idea is unchanged: a 3-stage deliberation with **anonymized peer
+review** in Stage 2 so models can't play favorites.
 
 ## Architecture
 
-### Backend Structure (`backend/`)
+Everything lives in the `council/` package.
 
 **`config.py`**
-- Contains `COUNCIL_MODELS` (list of OpenRouter model identifiers)
-- Contains `CHAIRMAN_MODEL` (model that synthesizes final answer)
-- Uses environment variable `OPENROUTER_API_KEY` from `.env`
-- Backend runs on **port 8001** (NOT 8000 - user had another app on 8000)
+- `COUNCIL_MODELS`, `CHAIRMAN_MODEL` — LiteLLM model strings. Overridable via the
+  `COUNCIL_MODELS` (comma-separated) and `CHAIRMAN_MODEL` env vars.
+- `REQUEST_TIMEOUT` — per-request timeout (`COUNCIL_TIMEOUT` env, default 120s).
+- Loads `.env` via `python-dotenv`.
 
-**`openrouter.py`**
-- `query_model()`: Single async model query
-- `query_models_parallel()`: Parallel queries using `asyncio.gather()`
-- Returns dict with 'content' and optional 'reasoning_details'
-- Graceful degradation: returns None on failure, continues with successful responses
+**`llm.py`** — provider-agnostic model access via LiteLLM.
+- `query_model()` / `query_models_parallel()` — same interface the core expects;
+  return `{'content', 'reasoning'}` or `None` on failure (graceful degradation).
+- `aclose()` — closes LiteLLM's pooled async clients; call once before a one-shot
+  process exits (the CLI does). A long-lived server must NOT call it per request.
+- `litellm.drop_params = True` so unsupported per-model params are ignored.
+- **All diagnostics go to `stderr`** — the MCP server speaks JSON-RPC over
+  stdout, so a stray `print()` to stdout would corrupt the protocol.
 
-**`council.py`** - The Core Logic
-- `stage1_collect_responses()`: Parallel queries to all council models
-- `stage2_collect_rankings()`:
-  - Anonymizes responses as "Response A, B, C, etc."
-  - Creates `label_to_model` mapping for de-anonymization
-  - Prompts models to evaluate and rank (with strict format requirements)
-  - Returns tuple: (rankings_list, label_to_model_dict)
-  - Each ranking includes both raw text and `parsed_ranking` list
-- `stage3_synthesize_final()`: Chairman synthesizes from all responses + rankings
-- `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
-- `calculate_aggregate_rankings()`: Computes average rank position across all peer evaluations
+**`core.py`** — the deliberation logic.
+- `deliberate(question, context=None)` — the public entry point. Stateless;
+  `context` is an optional string the caller injects (as a system message).
+  Returns a dict: `question, answer, chairman, aggregate_rankings, stage1,
+  stage2, label_to_model, errors, error`.
+- `stage1_collect_responses()` — parallel queries; returns survivors + errors.
+- `stage2_collect_rankings()` — anonymizes answers as "Response A/B/C…", prompts
+  for a strict `FINAL RANKING:` block, returns rankings + `label_to_model`.
+- `stage3_synthesize_final()` — chairman synthesis. Critiques are
+  **de-anonymized** (labels → model names) and the aggregate ranking is
+  summarized for the chairman. Falls back to the top-ranked individual answer if
+  the chairman call fails.
+- `parse_ranking_from_text()` — robust: case-insensitive header, markdown-
+  tolerant, dedupes, and filters to known labels.
+- `calculate_aggregate_rankings()` — average rank position + first-place votes,
+  sorted best-to-worst.
+- `result_to_markdown(result, verbose=False)` — renders the result for an agent;
+  concise = just the answer, verbose = + ranking + per-model answers/critiques.
 
-**`storage.py`**
-- JSON-based conversation storage in `data/conversations/`
-- Each conversation: `{id, created_at, messages[]}`
-- Assistant messages contain: `{role, stage1, stage2, stage3}`
-- Note: metadata (label_to_model, aggregate_rankings) is NOT persisted to storage, only returned via API
+**`server.py`** — the MCP server (`FastMCP`).
+- Tools: `council_deliberate(question, context="", verbose=False)` and
+  `council_info()`. Run with `python -m council.server` (stdio transport).
 
-**`main.py`**
-- FastAPI app with CORS enabled for localhost:5173 and localhost:3000
-- POST `/api/conversations/{id}/message` returns metadata in addition to stages
-- Metadata includes: label_to_model mapping and aggregate_rankings
+**`__main__.py`** — CLI: `python -m council "question" [-c CONTEXT] [-v]`. Wraps
+`deliberate()` and calls `aclose()` in a `finally` for clean shutdown.
 
-### Frontend Structure (`frontend/src/`)
+## Key design decisions
 
-**`App.jsx`**
-- Main orchestration: manages conversations list and current conversation
-- Handles message sending and metadata storage
-- Important: metadata is stored in the UI state for display but not persisted to backend JSON
+- **Stateless by design.** OpenClaw owns memory; the council takes a `context`
+  string. There is no conversation storage.
+- **LiteLLM, not direct SDKs.** Decouples the routing decision: default routes
+  through OpenRouter (one key), but any model can switch to a direct provider by
+  changing its string and setting that provider's key — no code change.
+- **Single-response shortcut.** With <2 successful Stage-1 answers, Stage 2 is
+  skipped (ranking one answer is meaningless).
+- **Stage 2 prompt is strict** (the `FINAL RANKING:` numbered block) so output is
+  parseable; the parser is lenient as a backstop.
 
-**`components/ChatInterface.jsx`**
-- Multiline textarea (3 rows, resizable)
-- Enter to send, Shift+Enter for new line
-- User messages wrapped in markdown-content class for padding
+## Common gotchas
 
-**`components/Stage1.jsx`**
-- Tab view of individual model responses
-- ReactMarkdown rendering with markdown-content wrapper
+1. **stdout is sacred for the MCP server.** Never `print()` to stdout in code the
+   server imports — use `stderr`. This is why `llm.py` logs to stderr.
+2. **`council` import in tests.** `pyproject.toml` sets
+   `[tool.pytest.ini_options] pythonpath = ["."]`. At runtime `python -m
+   council.server` works because CWD is on `sys.path`.
+3. **Running the server elsewhere.** Use `uv run --directory <path>` so `.env`
+   (loaded from CWD) is found.
+4. **Async teardown noise.** Without `aclose()`, a one-shot process can dump SSL
+   transport tracebacks after the loop closes. The CLI handles this.
 
-**`components/Stage2.jsx`**
-- **Critical Feature**: Tab view showing RAW evaluation text from each model
-- De-anonymization happens CLIENT-SIDE for display (models receive anonymous labels)
-- Shows "Extracted Ranking" below each evaluation so users can validate parsing
-- Aggregate rankings shown with average position and vote count
-- Explanatory text clarifies that boldface model names are for readability only
+## Testing
 
-**`components/Stage3.jsx`**
-- Final synthesized answer from chairman
-- Green-tinted background (#f0fff0) to highlight conclusion
+`uv run pytest`. The suite (`tests/`) mocks the network at the
+`query_models_parallel` / `query_model` boundary and feeds realistic, varied,
+and intentionally malformed model outputs through the real parse/aggregate/
+synthesis path. `tests/test_server.py` covers the MCP tool wrappers.
 
-**Styling (`*.css`)**
-- Light mode theme (not dark mode)
-- Primary color: #4a90e2 (blue)
-- Global markdown styling in `index.css` with `.markdown-content` class
-- 12px padding on all markdown content to prevent cluttered appearance
-
-## Key Design Decisions
-
-### Stage 2 Prompt Format
-The Stage 2 prompt is very specific to ensure parseable output:
-```
-1. Evaluate each response individually first
-2. Provide "FINAL RANKING:" header
-3. Numbered list format: "1. Response C", "2. Response A", etc.
-4. No additional text after ranking section
-```
-
-This strict format allows reliable parsing while still getting thoughtful evaluations.
-
-### De-anonymization Strategy
-- Models receive: "Response A", "Response B", etc.
-- Backend creates mapping: `{"Response A": "openai/gpt-5.1", ...}`
-- Frontend displays model names in **bold** for readability
-- Users see explanation that original evaluation used anonymous labels
-- This prevents bias while maintaining transparency
-
-### Error Handling Philosophy
-- Continue with successful responses if some models fail (graceful degradation)
-- Never fail the entire request due to single model failure
-- Log errors but don't expose to user unless all models fail
-
-### UI/UX Transparency
-- All raw outputs are inspectable via tabs
-- Parsed rankings shown below raw text for validation
-- Users can verify system's interpretation of model outputs
-- This builds trust and allows debugging of edge cases
-
-## Important Implementation Details
-
-### Relative Imports
-All backend modules use relative imports (e.g., `from .config import ...`) not absolute imports. This is critical for Python's module system to work correctly when running as `python -m backend.main`.
-
-### Port Configuration
-- Backend: 8001 (changed from 8000 to avoid conflict)
-- Frontend: 5173 (Vite default)
-- Update both `backend/main.py` and `frontend/src/api.js` if changing
-
-### Markdown Rendering
-All ReactMarkdown components must be wrapped in `<div className="markdown-content">` for proper spacing. This class is defined globally in `index.css`.
-
-### Model Configuration
-Models are hardcoded in `backend/config.py`. Chairman can be same or different from council members. The current default is Gemini as chairman per user preference.
-
-## Common Gotchas
-
-1. **Module Import Errors**: Always run backend as `python -m backend.main` from project root, not from backend directory
-2. **CORS Issues**: Frontend must match allowed origins in `main.py` CORS middleware
-3. **Ranking Parse Failures**: If models don't follow format, fallback regex extracts any "Response X" patterns in order
-4. **Missing Metadata**: Metadata is ephemeral (not persisted), only available in API responses
-
-## Future Enhancement Ideas
-
-- Configurable council/chairman via UI instead of config file
-- Streaming responses instead of batch loading
-- Export conversations to markdown/PDF
-- Model performance analytics over time
-- Custom ranking criteria (not just accuracy/insight)
-- Support for reasoning models (o1, etc.) with special handling
-
-## Testing Notes
-
-Use `test_openrouter.py` to verify API connectivity and test different model identifiers before adding to council. The script tests both streaming and non-streaming modes.
-
-## Data Flow Summary
+## Data flow
 
 ```
-User Query
-    ↓
-Stage 1: Parallel queries → [individual responses]
-    ↓
-Stage 2: Anonymize → Parallel ranking queries → [evaluations + parsed rankings]
-    ↓
-Aggregate Rankings Calculation → [sorted by avg position]
-    ↓
-Stage 3: Chairman synthesis with full context
-    ↓
-Return: {stage1, stage2, stage3, metadata}
-    ↓
-Frontend: Display with tabs + validation UI
+deliberate(question, context)
+  Stage 1: parallel answers ─────────────► [survivors] (+ errors)
+  Stage 2: anonymize → parallel rankings ► [evals + parsed rankings]
+           calculate_aggregate_rankings ─► [sorted by avg position]
+  Stage 3: chairman synthesis (de-anon)  ─► final answer (or fallback)
+  ► {answer, aggregate_rankings, stage1, stage2, label_to_model, errors}
 ```
 
-The entire flow is async/parallel where possible to minimize latency.
+## Future enhancement ideas
+
+- Streaming progress events through MCP as each stage completes.
+- Per-model concurrency limits / retries.
+- Configurable ranking criteria.
+- Optional caching of identical questions.

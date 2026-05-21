@@ -2,86 +2,136 @@
 
 ![llmcouncil](header.jpg)
 
-The idea of this repo is that instead of asking a question to your favorite LLM provider (e.g. OpenAI GPT 5.1, Google Gemini 3.0 Pro, Anthropic Claude Sonnet 4.5, xAI Grok 4, eg.c), you can group them into your "LLM Council". This repo is a simple, local web app that essentially looks like ChatGPT except it uses OpenRouter to send your query to multiple LLMs, it then asks them to review and rank each other's work, and finally a Chairman LLM produces the final response.
+A council of several LLMs that **deliberate** to answer a question, exposed as an
+**MCP tool** so an agent (e.g. [OpenClaw](https://en.wikipedia.org/wiki/OpenClaw))
+can convene it. Instead of trusting one model, you get a cross-examined,
+synthesized answer.
 
-In a bit more detail, here is what happens when you submit a query:
+Three stages:
 
-1. **Stage 1: First opinions**. The user query is given to all LLMs individually, and the responses are collected. The individual responses are shown in a "tab view", so that the user can inspect them all one by one.
-2. **Stage 2: Review**. Each individual LLM is given the responses of the other LLMs. Under the hood, the LLM identities are anonymized so that the LLM can't play favorites when judging their outputs. The LLM is asked to rank them in accuracy and insight.
-3. **Stage 3: Final response**. The designated Chairman of the LLM Council takes all of the model's responses and compiles them into a single final answer that is presented to the user.
+1. **First opinions** — every council model answers the question independently.
+2. **Review** — each model is shown the others' answers (anonymized, so it can't
+   play favorites) and ranks them best-to-worst.
+3. **Final answer** — a *chairman* model synthesizes everything into one answer,
+   weighing the peer ranking and critiques.
 
-## Vibe Code Alert
+> Adapted from Andrej Karpathy's original [llm-council](https://github.com/karpathy/llm-council)
+> (a web app over OpenRouter). This fork is headless: no web UI, provider-agnostic
+> via LiteLLM, and driven by an agent through MCP.
 
-This project was 99% vibe coded as a fun Saturday hack because I wanted to explore and evaluate a number of LLMs side by side in the process of [reading books together with LLMs](https://x.com/karpathy/status/1990577951671509438). It's nice and useful to see multiple responses side by side, and also the cross-opinions of all LLMs on each other's outputs. I'm not going to support it in any way, it's provided here as is for other people's inspiration and I don't intend to improve it. Code is ephemeral now and libraries are over, ask your LLM to change it in whatever way you like.
+## How it differs from the original
+
+- **No frontend, no server, no database.** It's a library + an MCP server.
+- **Provider-agnostic via [LiteLLM](https://docs.litellm.ai/).** Route everything
+  through OpenRouter with one key, or point any single model at a provider's API
+  directly — by changing one config string, no code change.
+- **Stateless.** The council has no memory; the calling agent owns context and
+  passes in whatever is relevant.
 
 ## Setup
 
-### 1. Install Dependencies
+Requires [uv](https://docs.astral.sh/uv/).
 
-The project uses [uv](https://docs.astral.sh/uv/) for project management.
-
-**Backend:**
 ```bash
 uv sync
+cp .env.example .env   # then add your key(s)
 ```
 
-**Frontend:**
-```bash
-cd frontend
-npm install
-cd ..
-```
-
-### 2. Configure API Key
-
-Create a `.env` file in the project root:
+By default every model is routed through OpenRouter, so you only need one key in
+`.env`:
 
 ```bash
 OPENROUTER_API_KEY=sk-or-v1-...
 ```
 
-Get your API key at [openrouter.ai](https://openrouter.ai/). Make sure to purchase the credits you need, or sign up for automatic top up.
+### Choosing models / providers
 
-### 3. Configure Models (Optional)
+Models are LiteLLM strings in `council/config.py` (or override via env). The
+prefix decides the provider and which key is used:
 
-Edit `backend/config.py` to customize the council:
+| Model string | Provider | Key needed |
+|---|---|---|
+| `openrouter/anthropic/claude-sonnet-4.5` | via OpenRouter | `OPENROUTER_API_KEY` |
+| `anthropic/claude-sonnet-4.5` | Anthropic directly | `ANTHROPIC_API_KEY` |
+| `gemini/gemini-3-pro-preview` | Google directly | `GEMINI_API_KEY` |
+
+So you can start fully on OpenRouter and later move just the models where direct
+billing or native features (e.g. prompt caching) are worth it — one string at a
+time. Override without editing code:
+
+```bash
+COUNCIL_MODELS=openrouter/openai/gpt-5.1,anthropic/claude-sonnet-4.5
+CHAIRMAN_MODEL=openrouter/google/gemini-3-pro-preview
+```
+
+## Use it from an agent (MCP)
+
+Run the server (stdio transport):
+
+```bash
+uv run python -m council.server
+```
+
+Register it with your agent. For OpenClaw, add to `.mcp.json` /
+`openclaw.json`:
+
+```json
+{
+  "mcpServers": {
+    "llm-council": {
+      "command": "uv",
+      "args": ["run", "--directory", "/absolute/path/to/llm-council", "python", "-m", "council.server"]
+    }
+  }
+}
+```
+
+Keys are read from the project's `.env` (since `uv run --directory` runs there),
+or you can pass them in an `"env"` block.
+
+The server exposes two tools:
+
+- **`council_deliberate(question, context="", verbose=False)`** — convene the
+  council. Pass relevant background as `context` (the council has no memory).
+  Set `verbose=true` to also get each model's answer and the peer ranking.
+- **`council_info()`** — show the current roster and chairman.
+
+To teach the agent *when* to use it, copy `SKILL.md` into your OpenClaw skills
+directory, e.g. `~/.openclaw/workspace/skills/llm-council/SKILL.md`.
+
+## Use it from the shell (CLI)
+
+A convenience/fallback wrapper:
+
+```bash
+uv run python -m council "Should I rewrite this service in Rust?"
+uv run python -m council "..." --context "It's a 5k-line Python API." --verbose
+```
+
+## Use it as a library
 
 ```python
-COUNCIL_MODELS = [
-    "openai/gpt-5.1",
-    "google/gemini-3-pro-preview",
-    "anthropic/claude-sonnet-4.5",
-    "x-ai/grok-4",
-]
+from council import deliberate, result_to_markdown
 
-CHAIRMAN_MODEL = "google/gemini-3-pro-preview"
+result = await deliberate("your question", context="optional background")
+print(result["answer"])              # the synthesized final answer
+print(result["aggregate_rankings"])  # how the models ranked each other
+print(result_to_markdown(result, verbose=True))
 ```
 
-## Running the Application
+## Testing
 
-**Option 1: Use the start script**
 ```bash
-./start.sh
+uv run pytest
 ```
 
-**Option 2: Run manually**
+Tests mock the network and run realistic, deliberately-messy model outputs
+through the real parsing, aggregation, and synthesis code.
 
-Terminal 1 (Backend):
-```bash
-uv run python -m backend.main
-```
+## Notes
 
-Terminal 2 (Frontend):
-```bash
-cd frontend
-npm run dev
-```
-
-Then open http://localhost:5173 in your browser.
-
-## Tech Stack
-
-- **Backend:** FastAPI (Python 3.10+), async httpx, OpenRouter API
-- **Frontend:** React + Vite, react-markdown for rendering
-- **Storage:** JSON files in `data/conversations/`
-- **Package Management:** uv for Python, npm for JavaScript
+- **Graceful degradation:** if some models fail, the council proceeds with the
+  rest and reports which ones didn't respond. If the chairman fails, it falls
+  back to the top-ranked individual answer.
+- **Cost:** a run makes ~`2 × (council size) + 1` model calls. Use it for
+  high-stakes questions, not quick lookups.
